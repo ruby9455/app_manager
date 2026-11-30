@@ -14,3 +14,4 @@ nginx/*.local.*
 # AI model files
 .ai
 .cortex/
+.snowflake/
