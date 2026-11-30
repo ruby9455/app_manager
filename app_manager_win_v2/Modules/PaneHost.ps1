@@ -11,9 +11,10 @@ It then:
      running and bring its window forward;
   2. watches for <entry>.stop on a background thread: when it appears, Ctrl+C goes to this console (the app and this
      script), and the script exits 0, which makes Windows Terminal close the pane;
-  3. runs the app command, as the tuios edition's windows do: a banner, the command, its exit code, then a wait for
-     Enter before the pane closes.
-A Ctrl+C typed in the pane stops the app and leaves the pane open with its output.
+  3. runs the app command, as the tuios edition's windows do: a banner, the command, its exit code, then a wait:
+     Enter runs the app again in this pane, Ctrl+D closes the pane (as Windows Terminal offers for a failed tab).
+A Ctrl+C typed in the pane stops the app only: this script ignores it (unless the manager asked to stop), so the pane
+stays open with its output and can restart the app.
 #>
 param([Parameter(Mandatory)][string]$StateFile)
 
@@ -40,6 +41,12 @@ namespace AppManagerWt {
         [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
         [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
         [DllImport("kernel32.dll")] static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
+        [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(CtrlHandler handler, bool add);
+        delegate bool CtrlHandler(uint ctrlType);
+        static CtrlHandler keepHandler;
+
+        // Set when a Ctrl+C typed in the pane reached the app
+        public static volatile bool CtrlCSeen;
 
         // The Windows Terminal window hosting this console (its pseudo-console window's root owner)
         public static long WindowHandle() { return GetAncestor(GetConsoleWindow(), 3).ToInt64(); }
@@ -58,6 +65,17 @@ namespace AppManagerWt {
             });
             thread.IsBackground = true;
             thread.Start();
+        }
+
+        // Keep a typed Ctrl+C from PowerShell (it would end this script, and Windows Terminal would close the pane); the
+        // app still gets it. While the stop file exists, PowerShell gets it too, so a stop from the manager ends the script.
+        public static void IgnoreTypedCtrlC(string stopPath) {
+            keepHandler = ctrlType => {
+                if (ctrlType != 0 || File.Exists(stopPath)) { return false; }
+                CtrlCSeen = true;
+                return true;
+            };
+            SetConsoleCtrlHandler(keepHandler, true);
         }
     }
 }
@@ -92,36 +110,46 @@ $__AppManagerPane.WindowHandle = [AppManagerWt.PaneHost]::WindowHandle()
 Remove-Item -LiteralPath $__AppManagerStopFile -ErrorAction SilentlyContinue
 [System.IO.File]::WriteAllText($StateFile, (ConvertTo-Json -InputObject $__AppManagerPane -Depth 5), $__AppManagerUtf8)
 [AppManagerWt.PaneHost]::WatchStopFile($__AppManagerStopFile)
+[AppManagerWt.PaneHost]::IgnoreTypedCtrlC($__AppManagerStopFile)
 
 $Host.UI.RawUI.WindowTitle = [string]$__AppManagerPane.Name
-Set-Location -LiteralPath ([string]$__AppManagerPane.WorkingDirectory)
-Write-Host "=== Starting: $($__AppManagerPane.Name) ===" -ForegroundColor Cyan
-Write-Host "Directory: $($__AppManagerPane.WorkingDirectory)"
-Write-Host '---'
-
-$__AppManagerCompleted = $false
 try {
-    $global:LASTEXITCODE = 0
-    try {
-        . ([scriptblock]::Create([string]$__AppManagerPane.RunCommand))
-        $__AppManagerExitCode = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
-    } catch {
-        Write-Error $_ -ErrorAction Continue
-        $__AppManagerExitCode = 1
-    }
-    # The app ended by itself (not by Ctrl+C). The pane stays registered while it waits, as a tuios window stays, so
-    # a stop or restart from the manager still closes it.
-    $__AppManagerCompleted = $true
-    Write-Host ''
-    Write-Host "=== App exited with code $__AppManagerExitCode ===" -ForegroundColor Yellow
-    # Wait for Enter, or for a stop from the manager (Ctrl+C does not interrupt a console read, so poll for both)
-    Write-Host 'Press Enter to close this pane...'
-    while (-not (Test-Path -LiteralPath $__AppManagerStopFile)) {
-        if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq [ConsoleKey]::Enter) { break }
-        Start-Sleep -Milliseconds 200
+    while ($true) {
+        Set-Location -LiteralPath ([string]$__AppManagerPane.WorkingDirectory)
+        Write-Host "=== Starting: $($__AppManagerPane.Name) ===" -ForegroundColor Cyan
+        Write-Host "Directory: $($__AppManagerPane.WorkingDirectory)"
+        Write-Host '---'
+
+        [AppManagerWt.PaneHost]::CtrlCSeen = $false
+        $global:LASTEXITCODE = 0
+        try {
+            . ([scriptblock]::Create([string]$__AppManagerPane.RunCommand))
+            $__AppManagerExitCode = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
+        } catch {
+            Write-Error $_ -ErrorAction Continue
+            $__AppManagerExitCode = 1
+        }
+        # The app ended (by itself or by a typed Ctrl+C). The pane stays registered while it waits, as a tuios window
+        # stays, so a stop or restart from the manager still closes it.
+        Write-Host ''
+        if ([AppManagerWt.PaneHost]::CtrlCSeen) { Write-Host '=== App stopped (Ctrl+C) ===' -ForegroundColor Yellow }
+        else { Write-Host "=== App exited with code $__AppManagerExitCode ===" -ForegroundColor Yellow }
+        # Wait for a key, or for a stop from the manager (a console read would not see the stop, so poll for both)
+        Write-Host 'Press Enter to restart the app, or Ctrl+D to close this pane.'
+        $__AppManagerRestart = $false
+        while (-not (Test-Path -LiteralPath $__AppManagerStopFile)) {
+            if ([Console]::KeyAvailable) {
+                $__AppManagerKey = [Console]::ReadKey($true)
+                if ($__AppManagerKey.Key -eq [ConsoleKey]::Enter) { $__AppManagerRestart = $true; break }
+                if ($__AppManagerKey.Key -eq [ConsoleKey]::D -and ($__AppManagerKey.Modifiers -band [ConsoleModifiers]::Control)) { break }
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not $__AppManagerRestart) { break }
+        Write-Host ''
     }
 } finally {
     Unregister-AppManagerPane
-    # Exit 0 closes the pane: after the wait for Enter, or when the manager asked to stop
-    if ($__AppManagerCompleted -or (Test-Path -LiteralPath $__AppManagerStopFile)) { [Environment]::Exit(0) }
+    # Exit 0 closes the pane: after Ctrl+D, or when the manager asked to stop
+    [Environment]::Exit(0)
 }

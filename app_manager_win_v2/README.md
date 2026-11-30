@@ -105,8 +105,8 @@ and arrange tabs and panes, but not list, close or send keys to them, nor select
 - Every pane runs `Modules/PaneHost.ps1`. It records its process in the registry, runs the app, and watches for a stop
   request: then it sends Ctrl+C to its console and exits 0, which makes Windows Terminal close the pane. An app that
   ignores Ctrl+C is ended after 10 seconds.
-- An app that exits by itself leaves its pane open with its output and exit code until Enter is pressed (or the app is
-  stopped or restarted from the manager). Ctrl+C typed in a pane stops the app and leaves the pane open.
+- When an app ends, by itself or by Ctrl+C typed in its pane, the pane stays open with its output and exit code:
+  Enter runs the app again in that pane, Ctrl+D closes it (so does a stop or restart from the manager).
 
 Keep a group's tab to the manager: a pane split there by hand makes later splits land in the wrong place. Close stray
 panes and restart the group. If a group's apps are still running in another window (say, the manager was restarted
