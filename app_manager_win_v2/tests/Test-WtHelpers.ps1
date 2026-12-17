@@ -97,6 +97,78 @@ try {
     Assert-Equal 'split down 0 0' (Show-Placement (Placement $grid 'Grid B' @((Pane 'Grid App' 0), (Pane 'Grid A' 1)))) '2x2: B splits the app below'
     Assert-Equal 'split down 1 0' (Show-Placement (Placement $grid 'Grid C' $gridPanes)) '2x2: C splits A (PaneBeside) below'
 
+    # --- start order, the main pane, the layout preview ---
+    $flow = @(
+        [pscustomobject]@{ Name = 'Form'; Type = 'Streamlit'; Port = 8601; Group = 'Flow' },
+        [pscustomobject]@{ Name = 'Board'; Type = 'Streamlit'; Port = 8602; Group = 'Flow'; PaneSide = 'right' },
+        [pscustomobject]@{ Name = 'Admin'; Type = 'Streamlit'; Port = 8603; Group = 'Flow'; PaneSide = 'down'; PaneBeside = 'Board' },
+        [pscustomobject]@{ Name = 'Log'; Type = 'Streamlit'; Port = 8604; Group = 'Flow'; PaneSide = 'down'; PaneBeside = 'Form' },
+        [pscustomobject]@{ Name = 'A Solo'; Type = 'Streamlit'; Port = 8605 }
+    )
+    $flowByName = @(Get-SupportedApps $flow)
+    Assert-Equal 'A Solo|Admin|Board|Form|Log' (($flowByName | ForEach-Object Name) -join '|') 'the menu lists apps by name'
+    Assert-Equal 'Form|Board|Admin|Log|A Solo' ((Get-SupportedApps $flow -KeepOrder | ForEach-Object Name) -join '|') 'and -KeepOrder keeps apps.json order'
+    Assert-Equal 'Form' (Get-WtGroupMain -Apps $flow -Group 'Flow').Name 'the main pane is the member with no PaneSide'
+    Assert-Equal 'A Solo|Form|Board|Admin|Log' ((Get-WtStartOrder -Apps $flow -Selected $flowByName | ForEach-Object Name) -join '|') 'start all: a group starts main pane, then panes without PaneBeside, then those with it'
+    Assert-Equal 'Form|Admin|A Solo' ((Get-WtStartOrder -Apps $flow -Selected @($flow[2], $flow[4], $flow[0]) | ForEach-Object Name) -join '|') 'a group starts where its first selected member is, main pane first'
+    $loop = @([pscustomobject]@{ Name = 'L1'; Group = 'L'; PaneSide = 'down'; PaneBeside = 'L2' }, [pscustomobject]@{ Name = 'L2'; Group = 'L'; PaneSide = 'down'; PaneBeside = 'L1' })
+    Assert-Equal 'L1|L2' ((Get-WtStartOrder -Apps $loop -Selected $loop | ForEach-Object Name) -join '|') 'a PaneBeside loop starts in apps.json order'
+    Assert-Equal 'split right 0 0' (Show-Placement (Placement $flowByName 'Board' @((Pane 'Admin' 1), (Pane 'Form' 0)))) 'a pane splits the main pane, not the member whose name comes first'
+    $flowPanes = @()
+    foreach ($entry in (Get-WtStartOrder -Apps $flow -Selected $flowByName | Where-Object Group)) {
+        $null = Get-WtGroupPlacement -Apps $flow -App $entry -Panes $flowPanes
+        $flowPanes += Pane $entry.Name $flowPanes.Count
+    }
+    Assert-Equal 'split down 1 0' (Show-Placement (Placement $flow 'Admin' @($flowPanes | Where-Object Name -ne 'Admin'))) 'restarting a pane by itself would split the pane it names again'
+    $preview = @(Get-WtLayoutPreview -Apps $flow -Group 'Flow' -Width 20 -Height 6)
+    Assert-Equal ('+---------+---------+|| Form    | Board   ||+---------+---------+|| Log     | Admin   |') ($preview[0], $preview[1], $preview[3], $preview[4] -join '|') 'the preview draws the 2x2'
+    $bot = @(
+        [pscustomobject]@{ Name = 'Web'; Type = 'Streamlit'; Port = 8611; Group = 'Bot'; PaneSide = 'right'; PaneBeside = 'Api' },
+        [pscustomobject]@{ Name = 'Api'; Type = 'Django'; Port = 8612; Group = 'Bot' },
+        [pscustomobject]@{ Name = 'Job'; CustomCommand = 'job'; Group = 'Bot'; PaneSide = 'down'; PaneRatio = 30 }
+    )
+    Assert-Equal 'Api|Job|Web' ((Get-WtStartOrder -Apps $bot -Selected $bot | ForEach-Object Name) -join '|') 'a pane without PaneBeside starts before one with it'
+    $preview = @(Get-WtLayoutPreview -Apps $bot -Group 'Bot' -Width 20 -Height 10)
+    Assert-Equal ('| Api     | Web     ||+---------+---------+|| Job               |') ($preview[1], $preview[7], $preview[8] -join '|') 'so it splits the whole tab: a full-width pane below, at 30%'
+    Assert-Equal 0 @(Get-WtLayoutWarnings -Apps $flow -Group 'Flow').Count 'a good layout has no warnings'
+    $bad = @([pscustomobject]@{ Name = 'B1'; Group = 'Bad'; PaneSide = 'left'; PaneBeside = '2x2' }, [pscustomobject]@{ Name = 'B2'; Group = 'Bad'; PaneSide = 'sideways' })
+    $warnings = @(Get-WtLayoutWarnings -Apps $bad -Group 'Bad') -join ' / '
+    Assert-True ($warnings -match "PaneBeside '2x2', which is not in group" -and $warnings -match "PaneSide 'sideways'") "warnings name what is wrong ($warnings)"
+
+    # --- the layout prompts: the group's members listed, PaneBeside picked by number ---
+    $script:answers = [System.Collections.Generic.Queue[string]]::new()
+    function global:Read-Host { param($Prompt) $script:answers.Dequeue() }
+    try {
+        'Flow', 'down', '2x2', '2', '40' | ForEach-Object { $script:answers.Enqueue($_) }
+        $layout = Read-LayoutFields -Apps @($flow | Where-Object Name -ne 'Admin') -Self 'Admin' 6> $null
+        Assert-Equal 'Flow down Board 40' "$($layout.Group) $($layout.PaneSide) $($layout.PaneBeside) $($layout.PaneRatio)" 'PaneBeside by number from the list (a name not in the group is asked again)'
+    } finally { Remove-Item function:global:Read-Host }
+
+    # --- restart in place: a pane host (hidden, no Windows Terminal) runs a command, is held, and runs again ---
+    $ping = Join-Path $env:SystemRoot 'System32\PING.EXE'
+    $marker = Join-Path $tmp 'second-run.txt'
+    $hostFile = Get-WtPaneFile 'Host Test'
+    [IO.File]::WriteAllText($hostFile, (ConvertTo-Json -InputObject ([ordered]@{ Name = 'Host Test'; Window = $null; Group = $null; Where = 'tab'; PaneId = $null
+        WorkingDirectory = $tmp; RunCommand = "& '$ping' -n 120 127.0.0.1 | Out-Null"; Launched = [DateTime]::UtcNow.ToFileTimeUtc(); HostPid = $null; HostStart = $null; WindowHandle = $null })))
+    $hostProcess = Start-Process (Get-PwshPath) -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $modules 'PaneHost.ps1'), '-StateFile', $hostFile) -WindowStyle Hidden -PassThru
+    try {
+        for ($i = 0; $i -lt 50 -and -not (Get-WtPane 'Host Test').Running; $i++) { Start-Sleep -Milliseconds 200 }
+        $hostPid = [int](Get-WtPane 'Host Test').HostPid
+        for ($i = 0; $i -lt 25 -and @(Get-WtAppProcessIds $hostPid).Count -eq 0; $i++) { Start-Sleep -Milliseconds 200 }
+        Assert-True (@(Get-WtAppProcessIds $hostPid).Count -gt 0) 'the pane host runs the app'
+        Assert-True (Suspend-WtPane 'Host Test' -Seconds 5) 'suspend finds the pane'
+        Assert-True (@(Get-WtAppProcessIds $hostPid).Count -eq 0 -and -not $hostProcess.HasExited) 'the app ends on Ctrl+C, the pane host stays'
+        Assert-True (Resume-WtPane 'Host Test' -RunCommand "Set-Content '$marker' 'again'; & '$ping' -n 120 127.0.0.1 | Out-Null") 'resume finds the pane'
+        for ($i = 0; $i -lt 25 -and -not (Test-Path $marker); $i++) { Start-Sleep -Milliseconds 200 }
+        Assert-True (Test-Path $marker) 'the pane runs the new command'
+        Start-Sleep -Seconds 4
+        Assert-True (@(Get-WtAppProcessIds $hostPid).Count -gt 0 -and -not (Test-Path (Get-WtRestartFile $hostFile))) 'and no Ctrl+C left over reaches it'
+        Assert-True (Stop-WtPane 'Host Test') 'a stop still finds the pane'
+        Assert-True ($hostProcess.WaitForExit(5000)) 'and ends its host'
+    } finally {
+        if (-not $hostProcess.HasExited) { foreach ($id in @(Get-WtDescendantProcessIds $hostProcess.Id)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }; $hostProcess.Kill() }
+    }
+
     # --- registry ---
     $paneFile = Get-WtPaneFile 'Reg Test'
     $me = Get-Process -Id $PID
@@ -194,6 +266,13 @@ try {
         Assert-True ($g['Grid A'].X -eq $g['Grid C'].X -and $g['Grid A'].Y -lt $g['Grid C'].Y) 'C is below A (right column)'
         Assert-True ($g['Grid App'].Y -eq $g['Grid A'].Y -and $g['Grid App'].X -lt $g['Grid A'].X) 'A is right of the app (top row)'
         Assert-True ((Get-WtPane 'Grid App').WindowHandle -eq (Get-WtPane 'Shop').WindowHandle) 'in the same window as the other group, in a tab of its own'
+
+        # Restart in place: the pane keeps its host and its place
+        $aHost = [int](Get-WtPane 'Grid A').HostPid
+        $before = (Get-Layout 'Grid App')['Grid A'].ToString()
+        Assert-True ((Suspend-WtPane 'Grid A') -and (Resume-WtPane 'Grid A')) 'restart in place finds the pane'
+        Start-Sleep -Seconds 1
+        Assert-True ([int](Get-WtPane 'Grid A').HostPid -eq $aHost -and (Get-Layout 'Grid App')['Grid A'].ToString() -eq $before) 'and the app runs again in the same pane, in its place'
 
         Start-Entry $apps 'Solo'
         Assert-Equal "tab $session" "$((Get-WtPane 'Solo').Where) $((Get-WtPane 'Solo').Window)" 'an app with no Group opens as a tab of the session window'

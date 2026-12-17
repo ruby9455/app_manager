@@ -42,6 +42,7 @@ $script:LandingPagePort = 1111          # Default port for landing page
 $script:LandingPageName = '_Dashboard'
 
 $script:Apps = @()
+$script:AppsFileOrder = @()
 $script:AppsJsonPath = $null
 $script:SkipLandingPage = [bool]$NoLanding
 $script:NetworkUrl = ''
@@ -88,6 +89,7 @@ INTERACTIVE COMMANDS:
         d [num(s)]  Delete app(s) by index (e.g., 1,2,3)
     Windows Terminal:
         l           List panes
+        g [num]     Show the groups' layouts (or app num's group): how their panes are placed
         t           Bring the app windows to the front
         t [num]     Show an app's tab (and pane)
     Other:
@@ -157,7 +159,10 @@ function Import-AppsJson {
     Write-Host "Loading apps from: $jsonPath" -ForegroundColor Cyan
     # Add/edit/delete save back to the same file
     $script:AppsJsonPath = $jsonPath
-    $script:Apps = @(Get-SupportedApps @(Read-AppsFile $jsonPath))
+    $entries = @(Read-AppsFile $jsonPath)
+    $script:Apps = @(Get-SupportedApps $entries)
+    # The same entries in apps.json order: group layouts follow it (Get-WtStartOrder, Get-WtGroupPlacement)
+    $script:AppsFileOrder = @(Get-SupportedApps $entries -KeepOrder)
     if ($script:Apps.Count -eq 0) { Write-Host 'No supported apps found in apps.json' -ForegroundColor Yellow }
     Write-Host "Found $($script:Apps.Count) supported apps" -ForegroundColor Green
 }
@@ -292,23 +297,22 @@ function Show-Apps {
     Write-Host '────┴────────────────────────────────┴────────────┴────────┴────────────────┴──────────' -ForegroundColor Magenta
 }
 
-# Start a single app
-function Start-App {
+# Check an app and build its launch: @{ WorkingDirectory; RunCommand }, $null (with the error shown) when it cannot run
+function Get-AppLaunch {
     param([object]$App)
     $name = [string](Get-AppField $App 'Name')
     $appPath = [string](Get-AppField $App 'AppPath')
     $type = [string](Get-AppField $App 'Type')
-    $port = Get-AppPort $App
     $indexPath = [string](Get-AppField $App 'IndexPath')
 
     # Validate app
-    if (-not $name) { Write-Host 'Error: App missing Name' -ForegroundColor Red; return }
-    if (-not $appPath -or -not (Test-Path -LiteralPath $appPath -PathType Container)) { Write-Host "Error: AppPath not found: $appPath" -ForegroundColor Red; return }
+    if (-not $name) { Write-Host 'Error: App missing Name' -ForegroundColor Red; return $null }
+    if (-not $appPath -or -not (Test-Path -LiteralPath $appPath -PathType Container)) { Write-Host "Error: AppPath not found: $appPath" -ForegroundColor Red; return $null }
 
     # Check if index file exists for web apps
     if ($type -in @('Streamlit', 'Flask', 'Dash') -and $indexPath) {
         $fullIndexPath = if ([IO.Path]::IsPathRooted($indexPath)) { $indexPath } else { Join-Path $appPath $indexPath }
-        if (-not (Test-Path -LiteralPath $fullIndexPath -PathType Leaf)) { Write-Host "Error: IndexPath not found: $fullIndexPath" -ForegroundColor Red; return }
+        if (-not (Test-Path -LiteralPath $fullIndexPath -PathType Leaf)) { Write-Host "Error: IndexPath not found: $fullIndexPath" -ForegroundColor Red; return $null }
     }
 
     # Resolve working directory
@@ -316,18 +320,44 @@ function Start-App {
 
     # Build run command
     try { $runCommand = Get-AppRunCommand -App $App -WorkingDirectory $workingDir }
-    catch { Write-Host "Error: Could not build run command for ${name}: $($_.Exception.Message)" -ForegroundColor Red; return }
+    catch { Write-Host "Error: Could not build run command for ${name}: $($_.Exception.Message)" -ForegroundColor Red; return $null }
+    return @{ WorkingDirectory = $workingDir; RunCommand = $runCommand }
+}
+
+# The app's pane is running (not just launched), so it can be restarted in place
+function Test-AppPaneRunning {
+    param([object]$App)
+    $pane = Get-WtPane ([string](Get-AppField $App 'Name'))
+    return [bool]($pane -and $pane.Running)
+}
+
+# Start a single app (-InBatch: one of several started together; a dry run shows their groups' sketches instead)
+function Start-App {
+    param([object]$App, [switch]$InBatch)
+    $name = [string](Get-AppField $App 'Name')
+    $port = Get-AppPort $App
+
+    $launch = Get-AppLaunch $App
+    if (-not $launch) { return }
+    $workingDir = $launch.WorkingDirectory
+    $runCommand = $launch.RunCommand
 
     if ($DryRun) {
         Write-Host "[DRY RUN] Would start '$name' in '$workingDir'" -ForegroundColor Yellow
         Write-Host "  Command: $runCommand" -ForegroundColor Cyan
         $group = [string](Get-AppField $App 'Group')
-        if ($group) { Write-Host "  Placement: $(Format-WtPlacement (Get-WtGroupPlacement -Apps $script:Apps -App $App)) (group '$group')" -ForegroundColor Cyan }
+        if ($group -and $InBatch) { Write-Host "  Placement: in group '$group' (see its sketch above)" -ForegroundColor Cyan }
+        elseif ($group) { Write-Host "  Placement: $(Format-WtPlacement (Get-WtGroupPlacement -Apps $script:AppsFileOrder -App $App)) (group '$group')" -ForegroundColor Cyan }
         else { Write-Host '  Placement: a tab' -ForegroundColor Cyan }
         return
     }
 
     # Check if already running
+    if (Test-AppPaneRunning $App) {
+        Write-Host "'$name' is already running in its pane" -ForegroundColor Yellow
+        if (Confirm-Action 'Restart it in its pane?') { Restart-App $App } else { Write-Host "Skipping $name" }
+        return
+    }
     if (Test-WtPane $name) {
         Write-Host "Warning: '$name' already has a pane" -ForegroundColor Yellow
         if (-not (Confirm-Action 'Close the existing pane and restart?')) { Write-Host "Skipping $name"; return }
@@ -344,7 +374,7 @@ function Start-App {
 
     # Launch in a pane: a tab, or its group's tab
     try {
-        Start-WtAppPane -Apps $script:Apps -App $App -Name $name -WorkingDirectory $workingDir -RunCommand $runCommand
+        Start-WtAppPane -Apps $script:AppsFileOrder -App $App -Name $name -WorkingDirectory $workingDir -RunCommand $runCommand
     } catch {
         Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
         return
@@ -376,14 +406,24 @@ function Stop-App {
     if ($stopped) { Write-Host "Stopped '$name'" -ForegroundColor Green } else { Write-Host "'$name' was not running" -ForegroundColor Yellow }
 }
 
-# Restart a single app
+# Restart a single app: in its pane when it has one running (the pane stays where it is), else stop and start
 function Restart-App {
     param([object]$App)
     $name = [string](Get-AppField $App 'Name')
     if ($DryRun) { Write-Host "[DRY RUN] Would restart '$name'" -ForegroundColor Yellow; return }
     Write-Host "Restarting '$name'..." -ForegroundColor Cyan
-    Stop-App $App
     $port = Get-AppPort $App
+    if (Test-AppPaneRunning $App) {
+        $launch = Get-AppLaunch $App
+        if (-not $launch) { return }
+        $null = Suspend-WtPane $name
+        if (($null -ne $port) -and (Test-PortInUse $port)) { $null = Stop-PortProcesses $port; $null = Wait-PortFree $port 5 }
+        if (Resume-WtPane $name -RunCommand $launch.RunCommand -WorkingDirectory $launch.WorkingDirectory) {
+            Write-Host "Restarted '$name' in its pane" -ForegroundColor Green
+            return
+        }
+    }
+    Stop-App $App
     if ($null -ne $port) { $null = Wait-PortFree $port 5 }
     Start-App $App
 }
@@ -398,13 +438,16 @@ function Update-App {
 
     Write-Host "===== Updating '$name' =====" -ForegroundColor Cyan
 
-    # Stop the app first
-    Stop-App $App
+    # Stop the app first: in its pane when it has one (it starts there again afterwards), else stop it
     $port = Get-AppPort $App
+    $inPane = (Test-AppPaneRunning $App) -and (Suspend-WtPane $name)
+    if (-not $inPane) { Stop-App $App }
+    if (($null -ne $port) -and (Test-PortInUse $port)) { $null = Stop-PortProcesses $port }
     if ($null -ne $port) { $null = Wait-PortFree $port 5 }
 
     if (-not $appPath -or -not (Test-Path -LiteralPath $appPath -PathType Container)) {
         Write-Host "Error: AppPath not found: $appPath" -ForegroundColor Red
+        if ($inPane) { $null = Resume-WtPane $name }
         return
     }
 
@@ -450,23 +493,36 @@ function Update-App {
 
     # Restart the app
     Write-Host "Starting '$name'..." -ForegroundColor Cyan
-    Start-App $App
+    if ($inPane) {
+        # In its pane, with the command as it is now; the old one if it cannot be built (the pane shows the error)
+        $launch = Get-AppLaunch $App
+        $resumed = if ($launch) { Resume-WtPane $name -RunCommand $launch.RunCommand -WorkingDirectory $launch.WorkingDirectory } else { Resume-WtPane $name }
+        if (-not $resumed) { Start-App $App }
+    } else {
+        Start-App $App
+    }
     Write-Host "Update complete for '$name'" -ForegroundColor Green
 }
 
-# Start apps by selection: comma-separated numbers (1-based, 0 for all) or names (ignoring case)
+# Start apps by selection: comma-separated numbers (1-based, 0 for all) or names (ignoring case). A group's members
+# start in layout order (Get-WtStartOrder), so each pane finds the pane it splits open.
 function Start-SelectedApps {
     param([string]$Selection)
+    $selected = [System.Collections.Generic.List[object]]::new()
     foreach ($item in ($Selection -split ',')) {
         $item = $item.Trim()
         if (-not $item) { continue }
-        if ($item -eq '0') {
-            foreach ($app in $script:Apps) { Start-App $app; Start-Sleep -Milliseconds 500 }
-            return
-        }
+        if ($item -eq '0') { $selected.Clear(); foreach ($app in $script:Apps) { $selected.Add($app) }; break }
         $app = if ($item -match '^\d+$') { Get-AppAtIndex $item } else { $script:Apps | Where-Object { ([string](Get-AppField $_ 'Name')) -ieq $item } | Select-Object -First 1 }
-        if ($app) { Start-App $app; Start-Sleep -Milliseconds 500 } else { Write-Host "Warning: Could not find app: $item" -ForegroundColor Yellow }
+        if ($app) { $selected.Add($app) } else { Write-Host "Warning: Could not find app: $item" -ForegroundColor Yellow }
     }
+    $order = @(Get-WtStartOrder -Apps $script:AppsFileOrder -Selected @($selected))
+    if ($DryRun -and $order.Count -gt 1) {
+        Write-Host "[DRY RUN] Start order: $(($order | ForEach-Object { [string](Get-AppField $_ 'Name') }) -join ', ')" -ForegroundColor Yellow
+        $groups = @($order | ForEach-Object { [string](Get-AppField $_ 'Group') } | Where-Object { $_ } | Select-Object -Unique)
+        foreach ($group in $groups) { Show-GroupLayout -Apps $script:AppsFileOrder -Group $group }
+    }
+    foreach ($app in $order) { Start-App $app -InBatch:($order.Count -gt 1); Start-Sleep -Milliseconds 500 }
 }
 
 # Stop all running apps
@@ -546,8 +602,8 @@ function Add-NewApp {
         if (-not $customCommand) { Write-Host 'Error: A Custom app needs a start command' -ForegroundColor Red; return }
     }
 
-    # Layout: entries in one group share a Windows Terminal window
-    $layout = Read-LayoutFields -Group (Get-GroupForAppPath $jsonFile $appPath)
+    # Layout: entries in one group share a Windows Terminal tab
+    $layout = Read-LayoutWithPreview -Name $name -Port $port -Group (Get-GroupForAppPath $jsonFile $appPath)
 
     $newApp = New-AppEntry -Name $name -Type $type -Port $port -AppPath $appPath -IndexPath $indexPath -VenvPath $venvPath -PackageManager $packageManager -CustomCommand $customCommand
     $newApp = Add-LayoutFields $newApp $layout
@@ -599,7 +655,7 @@ function Add-NewProcess {
     $folderGroup = Get-GroupForAppPath $jsonFile $appPath
     $folderApp = Get-AppNameForAppPath $jsonFile $appPath
     $defaultGroup = if ($folderGroup) { $folderGroup } else { $folderApp }
-    $layout = if ($defaultGroup) { Read-LayoutFields -Group $defaultGroup -PaneSide 'down' -PaneRatio '30' } else { Read-LayoutFields }
+    $layout = if ($defaultGroup) { Read-LayoutWithPreview -Name $name -Group $defaultGroup -PaneSide 'down' -PaneRatio '30' } else { Read-LayoutWithPreview -Name $name }
 
     $newApp = New-ProcessEntry -Name $name -AppPath $appPath -CustomCommand $customCommand -VenvPath $venvPath -PackageManager $packageManager
     $newApp = Add-LayoutFields $newApp $layout
@@ -632,6 +688,64 @@ function Read-Field {
     return [string]$Current
 }
 
+# A sketch of a group's tab when its apps start together, with its start order and anything that looks wrong
+function Show-GroupLayout {
+    param([object[]]$Apps, [Parameter(Mandatory)][string]$Group)
+    $members = @($Apps | Where-Object { ([string](Get-AppField $_ 'Group')) -ieq $Group })
+    if ($members.Count -eq 0) { Write-Host "Group '$Group' has no members" -ForegroundColor Yellow; return }
+    $order = @(Get-WtStartOrder -Apps $Apps -Selected $members | ForEach-Object { [string](Get-AppField $_ 'Name') })
+    Write-Host "Group '$Group' when its apps start together (in this order: $($order -join ', ')):" -ForegroundColor Cyan
+    foreach ($line in @(Get-WtLayoutPreview -Apps $Apps -Group $Group)) { Write-Host "  $line" }
+    foreach ($warning in @(Get-WtLayoutWarnings -Apps $Apps -Group $Group)) { Write-Host "  Warning: $warning" -ForegroundColor Yellow }
+}
+
+# g: the layout of every group, or of app <num>'s group
+function Show-GroupLayouts {
+    param([string]$Target)
+    if ($Target) {
+        $app = Get-AppAtIndex $Target
+        if (-not $app) { Write-Host "Invalid index: $Target" -ForegroundColor Red; return }
+        $group = [string](Get-AppField $app 'Group')
+        if (-not $group) { Write-Host "'$(Get-AppField $app 'Name')' is not in a group: it opens as a tab of its own" -ForegroundColor Yellow; return }
+        Show-GroupLayout -Apps $script:AppsFileOrder -Group $group
+        return
+    }
+    $groups = @($script:AppsFileOrder | ForEach-Object { [string](Get-AppField $_ 'Group') } | Where-Object { $_ } | Select-Object -Unique)
+    if ($groups.Count -eq 0) { Write-Host 'No groups in apps.json: every app opens as a tab of its own' -ForegroundColor Yellow; return }
+    foreach ($group in $groups) { Show-GroupLayout -Apps $script:AppsFileOrder -Group $group; Write-Host '' }
+}
+
+# The layout fields (Read-LayoutFields), then a sketch of the group's tab with this entry in it, until confirmed.
+# -OldName: the entry's name in apps.json when editing (the sketch keeps it in its place there); a new one goes last.
+function Read-LayoutWithPreview {
+    param([string]$Name, [string]$OldName, [object]$Port, [string]$Group, [string]$PaneSide, [string]$PaneRatio, [string]$PaneBeside)
+    $entries = @(Get-SupportedApps @(Read-AppsFile $script:AppsJsonPath) -KeepOrder)
+    $others = @($entries | Where-Object { $n = [string](Get-AppField $_ 'Name'); $n -ine $Name -and (-not $OldName -or $n -ine $OldName) })
+    while ($true) {
+        $layout = Read-LayoutFields -Group $Group -PaneSide $PaneSide -PaneRatio $PaneRatio -PaneBeside $PaneBeside -Apps $others -Self $Name
+        if (-not $layout.Group) { return $layout }
+
+        # apps.json as it would be, for the sketch
+        $candidate = Add-LayoutFields ([pscustomobject]@{ Name = $Name; Port = $Port }) $layout
+        $apps = [System.Collections.Generic.List[object]]::new()
+        $placed = $false
+        foreach ($entry in $entries) {
+            $entryName = [string](Get-AppField $entry 'Name')
+            if ($OldName -and $entryName -ieq $OldName) { $apps.Add($candidate); $placed = $true }
+            elseif ($entryName -ine $Name) { $apps.Add($entry) }
+        }
+        if (-not $placed) { $apps.Add($candidate) }
+        Write-Host ''
+        Show-GroupLayout -Apps @($apps) -Group $layout.Group
+        if ($OldName -and (Test-WtPane $OldName)) {
+            Write-Host "  '$OldName' is running: a restart keeps its pane where it is; stop and start the group for the new layout" -ForegroundColor Cyan
+        }
+        $answer = Read-Host 'Use this layout? [Y/n]'
+        if (-not $answer -or $answer -match '^(?i:y|yes)$') { return $layout }
+        $Group = $layout.Group; $PaneSide = $layout.PaneSide; $PaneRatio = $layout.PaneRatio; $PaneBeside = $layout.PaneBeside
+    }
+}
+
 # Edit an existing app or process
 function Edit-App {
     param([string]$Target)
@@ -655,7 +769,7 @@ function Edit-App {
         $newCommand = Read-Field 'CustomCommand' $customCommand
         $newVenv = Read-Field 'VenvPath' (Get-AppField $app 'VenvPath')
         $newPackageManager = Read-Field 'PackageManager' (Get-AppField $app 'PackageManager')
-        $layout = Read-LayoutFields -Group (Get-AppField $app 'Group') -PaneSide (Get-AppField $app 'PaneSide') -PaneRatio (Get-AppField $app 'PaneRatio') -PaneBeside (Get-AppField $app 'PaneBeside')
+        $layout = Read-LayoutWithPreview -Name $newName -OldName $currentName -Port (Get-AppField $app 'Port') -Group (Get-AppField $app 'Group') -PaneSide (Get-AppField $app 'PaneSide') -PaneRatio (Get-AppField $app 'PaneRatio') -PaneBeside (Get-AppField $app 'PaneBeside')
 
         # Build updated process (fields this editor does not ask about, e.g. Port, are kept)
         $updated = New-ProcessEntry -Name $newName -AppPath $newAppPath -CustomCommand $newCommand -VenvPath $newVenv -PackageManager $newPackageManager
@@ -686,7 +800,7 @@ function Edit-App {
         $newVenv = Read-Field 'VenvPath' (Get-AppField $app 'VenvPath')
         $newPackageManager = Read-Field 'PackageManager' (Get-AppField $app 'PackageManager')
         $newNginx = Read-Field 'NginxPath (leave empty if none)' (Get-AppField $app 'NginxPath')
-        $layout = Read-LayoutFields -Group (Get-AppField $app 'Group') -PaneSide (Get-AppField $app 'PaneSide') -PaneRatio (Get-AppField $app 'PaneRatio') -PaneBeside (Get-AppField $app 'PaneBeside')
+        $layout = Read-LayoutWithPreview -Name $newName -OldName $currentName -Port $newPort -Group (Get-AppField $app 'Group') -PaneSide (Get-AppField $app 'PaneSide') -PaneRatio (Get-AppField $app 'PaneRatio') -PaneBeside (Get-AppField $app 'PaneBeside')
 
         # Build updated app (fields this editor does not ask about, e.g. BasePath, are kept)
         $updated = New-AppEntry -Name $newName -Type $newType -Port $newPort -AppPath $newAppPath -IndexPath $newIndex -VenvPath $newVenv -PackageManager $newPackageManager -NginxPath $newNginx -CustomCommand $newCommand
@@ -776,6 +890,7 @@ function Show-InteractiveMenu {
         Write-Host '    d [num(s)]  - Delete app(s) by index (e.g., 1,2,3)'
         Write-Host '  Windows Terminal'
         Write-Host '    l           - List panes'
+        Write-Host "    g [num]     - Show the groups' layouts (or app num's group): how their panes are placed"
         Write-Host '    t           - Bring the app windows to the front'
         Write-Host "    t [num]     - Show an app's tab (and pane)"
         Write-Host '  Other'
@@ -802,6 +917,11 @@ function Show-InteractiveMenu {
             '^(aa|add)$' { Add-NewApp; break }
             '^(ap|process)$' { Add-NewProcess; break }
             '^(l|list)$' { Show-WtPanes; break }
+            '^g$' { Show-GroupLayouts; break }
+            '^g( .*|[0-9].*)$' {
+                if ($target -match '^\d+$') { Show-GroupLayouts $target } else { Write-Host 'Usage: g [number]' -ForegroundColor Yellow }
+                break
+            }
             '^t( .*|[0-9].*)$' {
                 # Show an app's pane by index
                 if ($target -match '^\d+$') {

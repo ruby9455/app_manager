@@ -12,12 +12,14 @@ each pane runs PaneHost.ps1, which records its process and window in the registr
 - Everything opens in the home window: the Windows Terminal window the manager runs in (wt -w 0, the most recently
   activated window, after bringing it to the front), else the window named after the session ('app_manager').
 - An app with no Group opens as a tab of it.
-- A Group opens as a tab of its own, its panes split as PaneSide/PaneRatio/PaneBeside say (the same rules as the tuios
-  edition). Pane ids count up per tab and survive a sibling closing, so the registry keeps each pane's id and the next
+- A Group opens as a tab of its own, its panes split as PaneSide/PaneRatio/PaneBeside say (the tuios edition's fields;
+  here a group's members start in layout order, Get-WtStartOrder, and restarts keep a pane in place). Pane ids count up
+  per tab and survive a sibling closing, so the registry keeps each pane's id and the next
   id of each group's tab. Before a split the group's tab is selected: tabs have no names, so focus-tab tries their
   indexes and UI Automation, which shows the panes of the selected tab only (by their --title), tells which one it is.
 - After a launch the manager's tab is selected again (found by its pane's UI Automation RuntimeId).
 - Stopping writes <pane>.stop; the pane sends Ctrl+C to its console and exits 0, and Windows Terminal closes it.
+- Restarting writes <pane>.restart ("hold", then "go"): the app ends and runs again in the same pane, which stays put.
 #>
 
 Set-StrictMode -Version Latest
@@ -364,6 +366,12 @@ function Get-WtStopFile {
     return [IO.Path]::ChangeExtension($PaneFile, '.stop')
 }
 
+# <pane>.restart: "hold" ends the app and keeps its pane waiting, "go" runs it again in the pane (PaneHost.ps1)
+function Get-WtRestartFile {
+    param([Parameter(Mandatory)][string]$PaneFile)
+    return [IO.Path]::ChangeExtension($PaneFile, '.restart')
+}
+
 function Read-WtJson {
     param([Parameter(Mandatory)][string]$Path)
     try { return (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { return $null }
@@ -404,7 +412,7 @@ function Get-WtPanes {
         $pending = -not $running -and -not (Get-EntryField $pane 'HostPid') -and
             ($now - [int64](Get-EntryField $pane 'Launched')) -lt ($script:PendingSeconds * 10000000L)
         if (-not $running -and -not $pending) {
-            Remove-Item -LiteralPath $file.FullName, (Get-WtStopFile $file.FullName) -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $file.FullName, (Get-WtStopFile $file.FullName), (Get-WtRestartFile $file.FullName) -ErrorAction SilentlyContinue
             continue
         }
         $pane | Add-Member -NotePropertyName File -NotePropertyValue $file.FullName -Force
@@ -461,7 +469,7 @@ function Start-WtPane {
     elseif ($Mode -eq 'split') { $paneId = (Get-WtTabState $Group).NextPaneId; Set-WtTabState $Group -NextPaneId ($paneId + 1) }
 
     $file = Get-WtPaneFile $Name
-    Remove-Item -LiteralPath (Get-WtStopFile $file) -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Get-WtStopFile $file), (Get-WtRestartFile $file) -ErrorAction SilentlyContinue
     Write-WtJson $file ([ordered]@{
         Name = $Name; Window = $Target.Name; Group = $Group; Where = $Where; PaneId = $paneId
         WorkingDirectory = $WorkingDirectory; RunCommand = $RunCommand
@@ -500,6 +508,63 @@ function Get-EntryPaneRatio {
     return 0
 }
 
+# An entry's name, lower case: entries are told apart by name, ignoring case
+function Get-EntryKey { param([object]$Entry) return ([string](Get-EntryField $Entry 'Name')).ToLowerInvariant() }
+
+# A group's main pane: its member with no PaneSide, else its first member (in the order of -Apps, apps.json's)
+function Get-WtGroupMain {
+    param([object[]]$Apps, [Parameter(Mandatory)][string]$Group)
+    $members = @(@($Apps) | Where-Object { $_ -and ([string](Get-EntryField $_ 'Group')) -ieq $Group })
+    $main = @($members | Where-Object { -not (Get-EntryPaneSide $_) }) | Select-Object -First 1
+    if ($main) { return $main }
+    return $members | Select-Object -First 1
+}
+
+# The order to start -Selected in, so that each pane of a group finds the pane it splits already open:
+#   - an entry with no Group keeps its place
+#   - a group starts at the place of its first selected member: its main pane first, then the members without
+#     PaneBeside (in the order of -Apps, apps.json's; they split the main pane), then the members with PaneBeside, each
+#     after the pane it names
+function Get-WtStartOrder {
+    param([object[]]$Apps, [object[]]$Selected)
+    $order = [System.Collections.Generic.List[object]]::new()
+    $groupsDone = @{}
+    foreach ($entry in @($Selected)) {
+        if (-not $entry) { continue }
+        $group = [string](Get-EntryField $entry 'Group')
+        if (-not $group) { $order.Add($entry); continue }
+        if ($groupsDone.ContainsKey($group.ToLowerInvariant())) { continue }
+        $groupsDone[$group.ToLowerInvariant()] = $true
+
+        # The group's selected members, in the order of -Apps (any not in -Apps after them)
+        $picked = [ordered]@{}
+        foreach ($member in @(@($Apps) + @($Selected))) {
+            if (-not $member -or ([string](Get-EntryField $member 'Group')) -ine $group) { continue }
+            $key = Get-EntryKey $member
+            if ($picked.Contains($key)) { continue }
+            if (@($Selected | Where-Object { $_ -and (Get-EntryKey $_) -ceq $key }).Count -gt 0) { $picked[$key] = $member }
+        }
+        $main = Get-WtGroupMain -Apps @(@($Apps) + @($Selected)) -Group $group
+        $mainKey = if ($main) { Get-EntryKey $main } else { '' }
+
+        if ($picked.Contains($mainKey)) { $order.Add($picked[$mainKey]) }
+        $pending = [System.Collections.Generic.List[object]]::new()
+        foreach ($key in @($picked.Keys)) {
+            if ($key -ceq $mainKey) { continue }
+            if (Get-EntryField $picked[$key] 'PaneBeside') { $pending.Add($picked[$key]) } else { $order.Add($picked[$key]) }
+        }
+        # PaneBeside: after the pane it names, when that one is started too
+        while ($pending.Count -gt 0) {
+            $waiting = @($pending | ForEach-Object { Get-EntryKey $_ })
+            $next = @($pending | Where-Object { $waiting -notcontains ([string](Get-EntryField $_ 'PaneBeside')).ToLowerInvariant() }) | Select-Object -First 1
+            if (-not $next) { $next = $pending[0] }   # a loop of PaneBeside: start in apps.json order
+            $order.Add($next)
+            $null = $pending.Remove($next)
+        }
+    }
+    return @($order)
+}
+
 # The running members of an entry's group, in apps.json order: @{ Entry; Id = pane id }
 function Get-WtRunningGroupMembers {
     param([object[]]$Apps, [Parameter(Mandatory)][object]$App, [object[]]$Panes)
@@ -519,8 +584,8 @@ function Get-WtRunningGroupMembers {
 #   - no Group: a tab of the home window
 #   - no other pane of its Group running: a tab of its own (Mode 'grouptab')
 #   - PaneBeside names a running pane of the group: split that pane on the side PaneSide names (default: right)
-#   - else beside the group's main pane (the running member with a Port, else the first running one), split on the
-#     side PaneSide names, taking PaneRatio percent. A second pane with the same PaneSide splits the first one across
+#   - else beside the group's main pane (Get-WtGroupMain) when it runs, else the running member with a Port, else the
+#     first running one; split on the side PaneSide names, taking PaneRatio percent. A second pane with the same PaneSide splits the first one across
 #     (down/up -> right, left/right -> down), so the main pane keeps its share. An entry with no PaneSide (the app
 #     restarting while its scheduler runs) goes on the opposite side of that pane, taking the rest of the space.
 # -Panes is the registry (default: the current one). Returns @{ Mode = 'tab'|'grouptab'|'split'; Side; Target; Ratio }
@@ -533,7 +598,10 @@ function Get-WtGroupPlacement {
     $running = @(Get-WtRunningGroupMembers -Apps $Apps -App $App -Panes $Panes)
     if ($running.Count -eq 0) { return @{ Mode = 'grouptab' } }
 
-    $anchor = @($running | Where-Object { [string](Get-EntryField $_.Entry 'Port') -match '^\d+$' -and [int](Get-EntryField $_.Entry 'Port') -gt 0 }) + $running | Select-Object -First 1
+    $main = Get-WtGroupMain -Apps $Apps -Group $group
+    $mainKey = if ($main) { Get-EntryKey $main } else { '' }
+    $anchor = @($running | Where-Object { (Get-EntryKey $_.Entry) -ceq $mainKey }) +
+        @($running | Where-Object { [string](Get-EntryField $_.Entry 'Port') -match '^\d+$' -and [int](Get-EntryField $_.Entry 'Port') -gt 0 }) + $running | Select-Object -First 1
     $side = Get-EntryPaneSide $App
     $beside = [string](Get-EntryField $App 'PaneBeside')
     $target = if ($beside) { $running | Where-Object { ([string](Get-EntryField $_.Entry 'Name')) -ieq $beside } | Select-Object -First 1 } else { $null }
@@ -566,6 +634,110 @@ function Format-WtPlacement {
         'grouptab' { return 'a tab of its own for the group' }
         default { return 'a tab' }
     }
+}
+
+# A sketch of a group's tab when its members start together (in Get-WtStartOrder's order, placed by
+# Get-WtGroupPlacement), as lines of text. -Apps in apps.json order.
+function Get-WtLayoutPreview {
+    param([object[]]$Apps, [Parameter(Mandatory)][string]$Group, [int]$Width = 60, [int]$Height = 12)
+    $members = @(@($Apps) | Where-Object { $_ -and ([string](Get-EntryField $_ 'Group')) -ieq $Group })
+    if ($members.Count -eq 0) { return @() }
+
+    # The tab as a tree of hashtables: a leaf @{ Name }, or a split @{ Vertical (side by side); First; Second; Share
+    # (the second's share) }. A split replaces its target leaf in place, so the parent sees it.
+    $root = $null
+    $leaves = @{}
+    $panes = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in @(Get-WtStartOrder -Apps $Apps -Selected $members)) {
+        $name = [string](Get-EntryField $entry 'Name')
+        $leaf = @{ Name = $name }
+        $placement = Get-WtGroupPlacement -Apps $Apps -App $entry -Panes @($panes)
+        if ($null -eq $root) {
+            $root = $leaf
+        } else {
+            $target = $leaves[[int]$placement.Target]
+            $old = @{ Name = $target.Name }
+            $share = if ($placement.Ratio) { $placement.Ratio / 100 } else { 0.5 }
+            $vertical = $placement.Side -in @('left', 'right')
+            $first, $second, $secondShare = switch ($placement.Side) {
+                'up' { $leaf, $old, (1 - $share) }
+                'left' { $leaf, $old, (1 - $share) }
+                default { $old, $leaf, $share }
+            }
+            $target.Clear()
+            $target.Vertical = $vertical; $target.First = $first; $target.Second = $second; $target.Share = $secondShare
+            $leaves[[int]$placement.Target] = $old
+        }
+        $leaves[$panes.Count] = $leaf
+        $panes.Add([pscustomobject]@{ Name = $name; PaneId = $panes.Count; Running = $true })
+    }
+
+    # The panes' boxes: lines first, then all corners (where boxes meet), then the names
+    $boxes = [System.Collections.Generic.List[object]]::new()
+    $collect = {
+        param($node, [int]$x0, [int]$y0, [int]$x1, [int]$y1)
+        if (-not $node.ContainsKey('First')) { $boxes.Add(@($node.Name, $x0, $y0, $x1, $y1)); return }
+        if ($node.Vertical) {
+            $xm = $x0 + [int][Math]::Round(($x1 - $x0) * (1 - $node.Share))
+            & $collect $node.First $x0 $y0 $xm $y1; & $collect $node.Second $xm $y0 $x1 $y1
+        } else {
+            $ym = $y0 + [int][Math]::Round(($y1 - $y0) * (1 - $node.Share))
+            & $collect $node.First $x0 $y0 $x1 $ym; & $collect $node.Second $x0 $ym $x1 $y1
+        }
+    }
+    & $collect $root 0 0 $Width $Height
+    $grid = [char[][]]::new($Height + 1)
+    for ($y = 0; $y -le $Height; $y++) { $grid[$y] = [char[]](' ' * ($Width + 1)) }
+    foreach ($box in $boxes) {
+        $null, $x0, $y0, $x1, $y1 = $box
+        for ($x = $x0; $x -le $x1; $x++) { $grid[$y0][$x] = '-'; $grid[$y1][$x] = '-' }
+        for ($y = $y0; $y -le $y1; $y++) { $grid[$y][$x0] = '|'; $grid[$y][$x1] = '|' }
+    }
+    foreach ($box in $boxes) {
+        $null, $x0, $y0, $x1, $y1 = $box
+        $grid[$y0][$x0] = '+'; $grid[$y0][$x1] = '+'; $grid[$y1][$x0] = '+'; $grid[$y1][$x1] = '+'
+    }
+    foreach ($box in $boxes) {
+        $label, $x0, $y0, $x1, $y1 = $box
+        $room = $x1 - $x0 - 3
+        if ($room -lt 1 -or $y1 - $y0 -lt 2) { continue }
+        $label = [string]$label
+        if ($label.Length -gt $room) { $label = $label.Substring(0, [Math]::Max(1, $room - 1)) + '~' }
+        for ($i = 0; $i -lt $label.Length; $i++) { $grid[$y0 + 1][$x0 + 2 + $i] = $label[$i] }
+    }
+    return @($grid | ForEach-Object { -join $_ } | ForEach-Object { $_.TrimEnd() })
+}
+
+# What looks wrong in a group's layout fields, as messages (none when it is fine). -Apps in apps.json order.
+function Get-WtLayoutWarnings {
+    param([object[]]$Apps, [Parameter(Mandatory)][string]$Group)
+    $members = @(@($Apps) | Where-Object { $_ -and ([string](Get-EntryField $_ 'Group')) -ieq $Group })
+    if ($members.Count -eq 0) { return @() }
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $names = @($members | ForEach-Object { Get-EntryKey $_ })
+    $mains = @($members | Where-Object { -not (Get-EntryPaneSide $_) })
+    $mainName = [string](Get-EntryField (Get-WtGroupMain -Apps $Apps -Group $Group) 'Name')
+    if ($mains.Count -eq 0) { $warnings.Add("No main pane (every member has a PaneSide): '$mainName', the first in apps.json, opens the tab") }
+    if ($mains.Count -gt 1) { $warnings.Add("$($mains.Count) members have no PaneSide ($(($mains | ForEach-Object { [string](Get-EntryField $_ 'Name') }) -join ', ')): only '$mainName' is the main pane, the others go right of it") }
+    foreach ($member in $members) {
+        $name = [string](Get-EntryField $member 'Name')
+        $side = [string](Get-EntryField $member 'PaneSide')
+        $beside = [string](Get-EntryField $member 'PaneBeside')
+        if ($side -and -not (Get-EntryPaneSide $member)) { $warnings.Add("'$name' has PaneSide '$side': use left, right, up or down") }
+        if (-not $beside) { continue }
+        if ($beside -ieq $name) { $warnings.Add("'$name' has PaneBeside set to itself; it splits the main pane"); continue }
+        if ($names -notcontains $beside.ToLowerInvariant()) { $warnings.Add("'$name' has PaneBeside '$beside', which is not in group '$Group'; it splits the main pane"); continue }
+        # Follow PaneBeside back: a loop means none of them can start after the one it names
+        $seen = @($name.ToLowerInvariant()); $next = $beside
+        while ($next) {
+            if ($next -ieq $name) { $warnings.Add("PaneBeside of '$name' leads back to it: $(($seen + $next.ToLowerInvariant()) -join ' -> ')"); break }
+            if ($seen -contains $next.ToLowerInvariant()) { break }
+            $seen += $next.ToLowerInvariant()
+            $nextEntry = $members | Where-Object { (Get-EntryKey $_) -ceq $next.ToLowerInvariant() } | Select-Object -First 1
+            $next = if ($nextEntry) { [string](Get-EntryField $nextEntry 'PaneBeside') } else { '' }
+        }
+    }
+    return @($warnings | Select-Object -Unique)
 }
 
 # Open an app's pane where its Group puts it (see Get-WtGroupPlacement), then select the manager's tab again
@@ -643,6 +815,16 @@ function Get-WtDescendantProcessIds {
     return @($order)
 }
 
+# The app's processes under a pane's host: its descendants, without a console host (conhost, OpenConsole), which
+# belongs to the console and ends with it
+function Get-WtAppProcessIds {
+    param([Parameter(Mandatory)][int]$ProcessId)
+    return @(Get-WtDescendantProcessIds $ProcessId | Where-Object {
+        $process = Get-Process -Id $_ -ErrorAction SilentlyContinue
+        $process -and $process.ProcessName -notin @('conhost', 'OpenConsole')
+    })
+}
+
 function Wait-WtProcessExit {
     param([Parameter(Mandatory)][int[]]$ProcessIds, [int]$Seconds = 10)
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
@@ -673,8 +855,45 @@ function Stop-WtPanes {
         }
     }
     foreach ($pane in @($Panes | Where-Object { $_ })) {
-        Remove-Item -LiteralPath $pane.File, (Get-WtStopFile $pane.File) -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $pane.File, (Get-WtStopFile $pane.File), (Get-WtRestartFile $pane.File) -ErrorAction SilentlyContinue
     }
+}
+
+# End an app but keep its pane, where it is, waiting for Resume-WtPane: restart and update use this, so a restart never
+# moves a pane. Ctrl+C first; after -Seconds the app's processes are ended (not the pane's host). $false when the app
+# has no running pane.
+function Suspend-WtPane {
+    param([Parameter(Mandatory)][string]$Name, [int]$Seconds = 10)
+    $pane = Get-WtPane $Name
+    if (-not $pane -or -not $pane.Running) { return $false }
+    [IO.File]::WriteAllText((Get-WtRestartFile $pane.File), 'hold')
+    $hostPid = [int]$pane.HostPid
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while (@(Get-WtAppProcessIds $hostPid).Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    $left = @(Get-WtAppProcessIds $hostPid)
+    if ($left.Count -gt 0) {
+        Write-Host "'$Name' did not stop on Ctrl+C; ending its processes" -ForegroundColor Yellow
+        foreach ($id in $left) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+        $null = Wait-WtProcessExit $left 5
+    }
+    return $true
+}
+
+# Run a suspended app again in its pane, with -RunCommand/-WorkingDirectory when given (else the ones it had)
+function Resume-WtPane {
+    param([Parameter(Mandatory)][string]$Name, [string]$RunCommand, [string]$WorkingDirectory)
+    $pane = Get-WtPane $Name
+    if (-not $pane -or -not $pane.Running) { return $false }
+    if ($RunCommand -or $WorkingDirectory) {
+        $entry = Read-WtJson $pane.File
+        if ($entry) {
+            if ($RunCommand) { $entry.RunCommand = $RunCommand }
+            if ($WorkingDirectory) { $entry.WorkingDirectory = $WorkingDirectory }
+            Write-WtJson $pane.File $entry
+        }
+    }
+    [IO.File]::WriteAllText((Get-WtRestartFile $pane.File), 'go')
+    return $true
 }
 
 # Stop an app's pane; $false when it has none
@@ -779,9 +998,10 @@ Export-ModuleMember -Function @(
     'Get-PwshPath', 'New-WtLaunchArguments', 'Get-WtVisiblePanes', 'Initialize-WtHome', 'Get-WtHome', 'Get-WtHomeTarget',
     'Get-WtPaneTarget', 'Get-WtTargetArguments', 'Invoke-WtTarget', 'Show-WtWindow', 'Find-WtTab', 'Get-WtTabState',
     'Set-WtTabState', 'Get-WtGroupTarget', 'Select-WtGroupTab', 'Select-WtManagerTab',
-    'Get-WtStateDir', 'Get-WtPaneFile', 'Get-WtStopFile', 'Test-WtPaneAlive',
+    'Get-WtStateDir', 'Get-WtPaneFile', 'Get-WtStopFile', 'Get-WtRestartFile', 'Test-WtPaneAlive',
     'Get-WtPanes', 'Get-WtPane', 'Test-WtPane', 'Start-WtPane',
-    'Get-WtGroupPlacement', 'Format-WtPlacement', 'Start-WtAppPane', 'Start-WtDashboardPane',
-    'Get-WtDescendantProcessIds', 'Stop-WtPanes', 'Stop-WtPane', 'Stop-AllWtPanes', 'Show-WtPanes',
+    'Get-WtGroupMain', 'Get-WtStartOrder', 'Get-WtGroupPlacement', 'Format-WtPlacement', 'Get-WtLayoutPreview',
+    'Get-WtLayoutWarnings', 'Start-WtAppPane', 'Start-WtDashboardPane',
+    'Get-WtDescendantProcessIds', 'Get-WtAppProcessIds', 'Stop-WtPanes', 'Stop-WtPane', 'Stop-AllWtPanes', 'Suspend-WtPane', 'Resume-WtPane', 'Show-WtPanes',
     'Select-WtPane', 'Connect-WtSession', 'Get-MachineName', 'Get-WtAppsPath'
 )

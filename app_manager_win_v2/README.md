@@ -10,6 +10,7 @@ Everything opens in **the Windows Terminal window the manager runs in** (run out
 - An app with no `Group` opens as a **tab**.
 - The entries of a `Group` (an app and its schedulers) open **side by side in a tab of their own**, laid out as
   `PaneSide`, `PaneRatio` and `PaneBeside` say (see [Layouts](#layouts-group-paneside-paneratio-panebeside)).
+- Restart and update run an app again **in its pane**, so a pane never moves once its group is laid out.
 - After a start the manager's tab is selected again, so you can carry on typing; `t 3` shows app 3's tab.
 
 ## Requirements
@@ -34,8 +35,9 @@ Everything opens in **the Windows Terminal window the manager runs in** (run out
 
 The interactive commands are those of the tuios edition: start by number(s) or name (`0` for all), `s`/`r`/`u` stop,
 restart and update, `aa`/`ap` add an app or a process, `e`/`d` edit or delete, `D` toggles the dashboard, `l` lists
-the panes, `t` brings the app window to the front (`t 3` selects app 3's tab, and its pane in a group), `R` refreshes
-and `q` quits. The table's `Where` column shows where each running app is: `tab`, or its group.
+the panes, `g` shows the groups' layouts (`g 3`: app 3's group), `t` brings the app window to the front (`t 3` selects
+app 3's tab, and its pane in a group), `R` refreshes and `q` quits. The table's `Where` column shows where each running
+app is: `tab`, or its group.
 
 ## Configuration
 
@@ -54,26 +56,53 @@ is activated with its `Activate.ps1`.
 
 ## Layouts: Group, PaneSide, PaneRatio, PaneBeside
 
-The same four optional fields as the tuios edition, with the same meaning; the other editions keep them when they edit
-an entry.
+The same four optional fields as the tuios edition; the other editions keep them when they edit an entry. This edition
+also starts a group's members in layout order and restarts apps in their pane (below), so its layouts do not depend on
+the apps' names.
 
 | Field | Values | Meaning |
 |---|---|---|
 | `Group` | any name | Entries with the same Group open together in one tab |
-| `PaneSide` | `left`, `right`, `up`, `down` | Where the pane goes beside the group's app. Leave it out on the app itself |
+| `PaneSide` | `left`, `right`, `up`, `down` | Where the pane goes beside the pane it splits. Leave it out on the group's **main pane** |
+| `PaneBeside` | a member's Name | The pane it splits (default: the main pane), e.g. for a 2x2 |
 | `PaneRatio` | 1-99 | Share of the pane it splits, in percent (default: half) |
-| `PaneBeside` | an entry's Name | Split that pane of the group instead of the app (e.g. for 2x2) |
 
-How a pane is placed when it starts:
-
-- **No Group**: a tab of the manager's window.
-- **First pane of its group to start**: a tab of its own for the group. A group that is not running has no tab.
-- **The group already has a pane running**: it splits the pane `PaneBeside` names, else the group's app (the member
-  with a Port), on its `PaneSide`, taking `PaneRatio`. A second pane with the same `PaneSide` splits the first one
-  across instead (down/up then right), so the app keeps its share: an app with three `down` schedulers gets the
-  schedulers side by side under it. Started the other way round (the app restarting while its scheduler runs), the
-  app goes on the opposite side and takes the rest, so the layout comes out the same.
+- **The main pane** is the member with no `PaneSide` (or the first member in `apps.json` if all have one). It opens the
+  group's tab.
+- **Every other member splits one pane**: the one `PaneBeside` names, else the main pane, on its `PaneSide`, taking
+  `PaneRatio` percent of it.
+- **Start order**: starting several apps (`0`, `1,2,3`, or names) starts each group as a block: the main pane first,
+  then the members without `PaneBeside` (in `apps.json` order), then those with it, each after the pane it names. So
+  without `PaneBeside`, the first pane to split the main pane splits **the whole tab** (a full-width or full-height
+  pane); with `PaneBeside` it splits that one pane only.
+- **Restart and update** (`r`, `u`, and starting an app that already runs) stop the app with Ctrl+C and run it again in
+  the same pane, which keeps its place; `u` pauses it there while it pulls and syncs. A layout change in `apps.json`
+  takes effect when the group is stopped and started (`s`, then start).
+- **A single pane started while its group runs** (say, you closed it): it splits the pane `PaneBeside` names, else the
+  main pane. A second pane with the same `PaneSide` splits the first one across instead (down/up then right); the main
+  pane started beside its other members goes on the opposite side and takes the rest.
 - **The last pane of a group stops**: its tab closes.
+
+`g` shows each group's tab as it will look, with its start order and anything that looks wrong (no main pane, a
+`PaneBeside` that is not in the group, a loop). `aa`, `ap` and `e` explain the fields, list the group's members to pick
+`PaneBeside` by number, and show the same sketch before saving. For example, a 2x2:
+
+```json
+{ "Name": "Form",  "Type": "Streamlit", "Port": 8601, "AppPath": "C:\\Users\\me\\code\\my_app", "IndexPath": "form.py",  "Group": "My App" },
+{ "Name": "Board", "Type": "Streamlit", "Port": 8602, "AppPath": "C:\\Users\\me\\code\\my_app", "IndexPath": "board.py", "Group": "My App", "PaneSide": "right" },
+{ "Name": "Log",   "Type": "Streamlit", "Port": 8603, "AppPath": "C:\\Users\\me\\code\\my_app", "IndexPath": "log.py",   "Group": "My App", "PaneSide": "down", "PaneBeside": "Form" },
+{ "Name": "Admin", "Type": "Streamlit", "Port": 8604, "AppPath": "C:\\Users\\me\\code\\my_app", "IndexPath": "admin.py", "Group": "My App", "PaneSide": "down", "PaneBeside": "Board" }
+```
+
+```
++-----------------------------+-----------------------------+
+| Form                        | Board                       |
++-----------------------------+-----------------------------+
+| Log                         | Admin                       |
++-----------------------------+-----------------------------+
+```
+
+An app with a scheduler across the bottom (the scheduler has no `PaneBeside`, so it splits the whole tab):
 
 ```json
 { "Name": "My App", "Type": "Django", "Port": 8000, "AppPath": "C:\\Users\\me\\code\\my_app", "Group": "My App" },
@@ -81,9 +110,8 @@ How a pane is placed when it starts:
   "Group": "My App", "PaneSide": "down", "PaneRatio": 30 }
 ```
 
-Panes are placed as they start, so a layout depends on what is running: start the whole group (e.g. `3,4,5,6`) to get
-it as configured. `aa`, `ap` and `e` ask for the fields (an empty answer keeps the value shown, `-` clears it). `ap`
-puts a new process in the group of the app in the same folder, below it at 30%, and offers to add that app to the group.
+`ap` puts a new process in the group of the app in the same folder, below it at 30%, and offers to add that app to the
+group.
 
 ## How it works
 
@@ -105,8 +133,10 @@ and arrange tabs and panes, but not list, close or send keys to them, nor select
 - Every pane runs `Modules/PaneHost.ps1`. It records its process in the registry, runs the app, and watches for a stop
   request: then it sends Ctrl+C to its console and exits 0, which makes Windows Terminal close the pane. An app that
   ignores Ctrl+C is ended after 10 seconds.
+- A restart writes `<pane>.restart`: `hold` makes the pane send Ctrl+C but stay (the app's processes are ended after 10
+  seconds if need be), then `go` runs the app again there, with the command the manager wrote into the pane's entry.
 - When an app ends, by itself or by Ctrl+C typed in its pane, the pane stays open with its output and exit code:
-  Enter runs the app again in that pane, Ctrl+D closes it (so does a stop or restart from the manager).
+  Enter runs the app again in that pane, Ctrl+D closes it (so does a stop from the manager).
 
 Keep a group's tab to the manager: a pane split there by hand makes later splits land in the wrong place. Close stray
 panes and restart the group. If a group's apps are still running in another window (say, the manager was restarted
@@ -115,7 +145,7 @@ elsewhere), its new panes go to that window.
 ## Tests
 
 ```powershell
-pwsh -File tests/Test-WtHelpers.ps1         # placement rules, wt arguments, apps.json lookup, registry
+pwsh -File tests/Test-WtHelpers.ps1         # placement rules, start order, previews, restart in place, apps.json lookup, registry
 pwsh -File tests/Test-WtHelpers.ps1 -Live   # also real Windows Terminal windows (a throwaway session): layouts, tabs, stop
 ```
 

@@ -13,6 +13,10 @@ It then:
      script), and the script exits 0, which makes Windows Terminal close the pane;
   3. runs the app command, as the tuios edition's windows do: a banner, the command, its exit code, then a wait:
      Enter runs the app again in this pane, Ctrl+D closes the pane (as Windows Terminal offers for a failed tab).
+  4. restarts the app in this pane when the manager asks (restart and update keep the pane where it is): while
+     <entry>.restart exists Ctrl+C goes to the app as for a stop, but this script stays. Once the app has ended, "hold"
+     in the file keeps the pane waiting (e.g. while the manager updates the app), and "go" runs the app again, with the
+     command in the entry then (the manager writes the current one).
 A Ctrl+C typed in the pane stops the app only: this script ignores it (unless the manager asked to stop), so the pane
 stays open with its output and can restart the app.
 #>
@@ -20,6 +24,7 @@ param([Parameter(Mandatory)][string]$StateFile)
 
 # The app command runs in this script's scope: keep this script's own names unusual
 $__AppManagerStopFile = [IO.Path]::ChangeExtension($StateFile, '.stop')
+$__AppManagerRestartFile = [IO.Path]::ChangeExtension($StateFile, '.restart')
 $__AppManagerUtf8 = [System.Text.UTF8Encoding]::new($false)
 
 try {
@@ -51,12 +56,12 @@ namespace AppManagerWt {
         // The Windows Terminal window hosting this console (its pseudo-console window's root owner)
         public static long WindowHandle() { return GetAncestor(GetConsoleWindow(), 3).ToInt64(); }
 
-        // Send Ctrl+C to every process of this console when the file appears, again every 3 s while it stays
-        public static void WatchStopFile(string path) {
+        // Send Ctrl+C to every process of this console while either file exists: at once, then every 3 s
+        public static void WatchFiles(string stopPath, string restartPath) {
             var thread = new Thread(() => {
                 var sent = DateTime.MinValue;
                 while (true) {
-                    if (File.Exists(path) && (DateTime.UtcNow - sent).TotalSeconds >= 3) {
+                    if ((File.Exists(stopPath) || File.Exists(restartPath)) && (DateTime.UtcNow - sent).TotalSeconds >= 3) {
                         sent = DateTime.UtcNow;
                         GenerateConsoleCtrlEvent(0, 0);
                     }
@@ -107,9 +112,9 @@ if ($__AppManagerPane.HostPid -and $__AppManagerPane.HostPid -ne $PID) {
 $__AppManagerPane.HostPid = $PID
 $__AppManagerPane.HostStart = (Get-Process -Id $PID).StartTime.ToFileTimeUtc()
 $__AppManagerPane.WindowHandle = [AppManagerWt.PaneHost]::WindowHandle()
-Remove-Item -LiteralPath $__AppManagerStopFile -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $__AppManagerStopFile, $__AppManagerRestartFile -ErrorAction SilentlyContinue
 [System.IO.File]::WriteAllText($StateFile, (ConvertTo-Json -InputObject $__AppManagerPane -Depth 5), $__AppManagerUtf8)
-[AppManagerWt.PaneHost]::WatchStopFile($__AppManagerStopFile)
+[AppManagerWt.PaneHost]::WatchFiles($__AppManagerStopFile, $__AppManagerRestartFile)
 [AppManagerWt.PaneHost]::IgnoreTypedCtrlC($__AppManagerStopFile)
 
 $Host.UI.RawUI.WindowTitle = [string]$__AppManagerPane.Name
@@ -132,13 +137,26 @@ try {
         # The app ended (by itself or by a typed Ctrl+C). The pane stays registered while it waits, as a tuios window
         # stays, so a stop or restart from the manager still closes it.
         Write-Host ''
-        if ([AppManagerWt.PaneHost]::CtrlCSeen) { Write-Host '=== App stopped (Ctrl+C) ===' -ForegroundColor Yellow }
+        if (Test-Path -LiteralPath $__AppManagerRestartFile) { Write-Host '=== App stopped by the manager ===' -ForegroundColor Yellow }
+        elseif ([AppManagerWt.PaneHost]::CtrlCSeen) { Write-Host '=== App stopped (Ctrl+C) ===' -ForegroundColor Yellow }
         else { Write-Host "=== App exited with code $__AppManagerExitCode ===" -ForegroundColor Yellow }
-        # Wait for a key, or for a stop from the manager (a console read would not see the stop, so poll for both)
+        # Wait for a key, a restart or a stop from the manager (a console read would not see them, so poll for all)
         Write-Host 'Press Enter to restart the app, or Ctrl+D to close this pane.'
         $__AppManagerRestart = $false
+        $__AppManagerHeld = $false
         while (-not (Test-Path -LiteralPath $__AppManagerStopFile)) {
-            if ([Console]::KeyAvailable) {
+            if (Test-Path -LiteralPath $__AppManagerRestartFile) {
+                $__AppManagerSignal = ''
+                try { $__AppManagerSignal = ([string](Get-Content -LiteralPath $__AppManagerRestartFile -Raw -ErrorAction Stop)).Trim() } catch {}
+                if ($__AppManagerSignal -eq 'go') {
+                    Remove-Item -LiteralPath $__AppManagerRestartFile -ErrorAction SilentlyContinue
+                    # Let the watcher see the file gone, so no Ctrl+C reaches the new run
+                    Start-Sleep -Milliseconds 400
+                    $__AppManagerRestart = $true
+                    break
+                }
+                if (-not $__AppManagerHeld) { Write-Host 'Paused by the manager (e.g. updating); the app starts again when it is done.' -ForegroundColor Cyan; $__AppManagerHeld = $true }
+            } elseif ([Console]::KeyAvailable) {
                 $__AppManagerKey = [Console]::ReadKey($true)
                 if ($__AppManagerKey.Key -eq [ConsoleKey]::Enter) { $__AppManagerRestart = $true; break }
                 if ($__AppManagerKey.Key -eq [ConsoleKey]::D -and ($__AppManagerKey.Modifiers -band [ConsoleModifiers]::Control)) { break }
@@ -146,6 +164,12 @@ try {
             Start-Sleep -Milliseconds 200
         }
         if (-not $__AppManagerRestart) { break }
+        # The command may have changed (the manager writes the current one before a restart)
+        try {
+            $__AppManagerFresh = Get-Content -LiteralPath $StateFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($__AppManagerFresh.RunCommand) { $__AppManagerPane.RunCommand = $__AppManagerFresh.RunCommand }
+            if ($__AppManagerFresh.WorkingDirectory) { $__AppManagerPane.WorkingDirectory = $__AppManagerFresh.WorkingDirectory }
+        } catch {}
         Write-Host ''
     }
 } finally {

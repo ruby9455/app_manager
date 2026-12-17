@@ -55,16 +55,18 @@ function Save-AppsFile {
 }
 
 # Supported entries (a known Type, or a CustomCommand), one per name ignoring case, in name order
-# (the order jq's unique_by gives the tmux edition, so the numbers match)
+# (the order jq's unique_by gives the tmux edition, so the numbers match); -KeepOrder: in apps.json order
 function Get-SupportedApps {
-    param([object[]]$Apps)
+    param([object[]]$Apps, [switch]$KeepOrder)
     $byName = @{}
+    $ordered = [System.Collections.Generic.List[object]]::new()
     foreach ($app in @($Apps)) {
         $type = [string](Get-AppField $app 'Type')
         if (-not ($script:AppTypes -ccontains $type) -and -not (Test-HasValue (Get-AppField $app 'CustomCommand'))) { continue }
         $key = ([string](Get-AppField $app 'Name')).ToLowerInvariant()
-        if (-not $byName.ContainsKey($key)) { $byName[$key] = $app }
+        if (-not $byName.ContainsKey($key)) { $byName[$key] = $app; $ordered.Add($app) }
     }
+    if ($KeepOrder) { return @($ordered) }
     $keys = [string[]]@($byName.Keys)
     [Array]::Sort($keys, [StringComparer]::Ordinal)
     return @($keys | ForEach-Object { $byName[$_] })
@@ -126,11 +128,11 @@ function Merge-UnmanagedFields {
 function Format-AppJson { param([object]$App) return (ConvertTo-Json -InputObject $App -Depth 10) }
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Layout fields (as in the tuios edition): Group, PaneSide, PaneRatio, PaneBeside
-#   Group      entries with the same Group open together in one Windows Terminal window
-#   PaneSide   left/right/up/down: where the pane goes beside the group's main pane (empty: the main pane, or auto)
+# Layout fields: Group, PaneSide, PaneRatio, PaneBeside
+#   Group      entries with the same Group open together in one Windows Terminal tab
+#   PaneSide   left/right/up/down: where the pane goes beside the pane it splits (empty: the group's main pane)
 #   PaneRatio  1-99: the share in percent it takes of the pane it splits (empty: half)
-#   PaneBeside name of the pane of the group to split (empty: the group's app); e.g. for a 2x2 layout
+#   PaneBeside name of the pane of the group it splits (empty: the main pane); e.g. for a 2x2 layout
 # The other editions ignore these fields and keep them when they edit an entry.
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -160,32 +162,84 @@ function Set-AppGroupInFile {
     Save-AppsFile $Path @($apps)
 }
 
-# Interactive: Group, PaneSide, PaneRatio and PaneBeside. An empty answer keeps the value shown; "-" clears it.
-# The pane fields are asked only for an entry in a group, and PaneRatio/PaneBeside only with a PaneSide.
+# A group member's place in words, e.g. "main pane", "right of the main pane", "down of 'My App', 30%"
+function Format-PaneRole {
+    param([object]$Entry)
+    $side = ([string](Get-AppField $Entry 'PaneSide')).ToLowerInvariant()
+    if ($side -notin @('left', 'right', 'up', 'down')) { return 'main pane (no PaneSide)' }
+    $beside = [string](Get-AppField $Entry 'PaneBeside')
+    $ratio = [string](Get-AppField $Entry 'PaneRatio')
+    $role = "$side of " + $(if ($beside) { "'$beside'" } else { 'the main pane' })
+    if ($ratio) { $role += ", $ratio%" }
+    return $role
+}
+
+# Interactive: Group, PaneSide, PaneBeside and PaneRatio. An empty answer keeps the value shown; "-" clears it.
+# -Apps: the other entries, so the group's members can be listed and PaneBeside picked by number; -Self: this entry's
+# name. The pane fields are asked only for an entry in a group, and PaneBeside/PaneRatio only with a PaneSide.
 # Returns @{ Group; PaneSide; PaneRatio; PaneBeside }.
 function Read-LayoutFields {
-    param([string]$Group, [string]$PaneSide, [string]$PaneRatio, [string]$PaneBeside)
-    $answer = Read-Host "Group (entries in one group share a Windows Terminal window; - for none) [$Group]"
+    param([string]$Group, [string]$PaneSide, [string]$PaneRatio, [string]$PaneBeside, [object[]]$Apps, [string]$Self)
+    Write-Host ''
+    Write-Host 'Layout in Windows Terminal (optional)' -ForegroundColor Cyan
+    Write-Host '  - Entries with the same Group open together in one tab; an entry with no Group gets a tab of its own.'
+    Write-Host "  - The group's main pane is the member with no PaneSide: it opens the tab and starts first."
+    Write-Host '  - Every other member splits a pane of the group: the one PaneBeside names (empty: the main pane), on its'
+    Write-Host '    PaneSide (left/right/up/down), taking PaneRatio percent of it (empty: half).'
+    Write-Host '  - Without PaneBeside, the first pane to split the main pane splits the whole tab (a full-width or'
+    Write-Host '    full-height pane). Use PaneBeside to split one pane only, e.g. for a 2x2.'
+    Write-Host "  - 'g' in the menu shows a group's layout. Restarts keep panes where they are: stop and start a group to"
+    Write-Host '    lay it out again.'
+    $answer = Read-Host "Group (- for none) [$Group]"
     if ($answer -eq '-') { $Group = '' } elseif ($answer) { $Group = $answer }
     if (-not $Group) { return @{ Group = ''; PaneSide = ''; PaneRatio = ''; PaneBeside = '' } }
 
+    $members = @(@($Apps) | Where-Object { $_ -and ([string](Get-AppField $_ 'Group')) -ieq $Group -and ([string](Get-AppField $_ 'Name')) -ine $Self })
+    $main = $members | Where-Object { ([string](Get-AppField $_ 'PaneSide')).ToLowerInvariant() -notin @('left', 'right', 'up', 'down') } | Select-Object -First 1
+    if ($members.Count -eq 0) {
+        Write-Host "  Group '$Group' has no other members yet: leave PaneSide empty to make this its main pane." -ForegroundColor Cyan
+    } else {
+        Write-Host "  Group '$Group' has:" -ForegroundColor Cyan
+        for ($i = 0; $i -lt $members.Count; $i++) {
+            Write-Host ('    {0}) {1,-32} {2}' -f ($i + 1), [string](Get-AppField $members[$i] 'Name'), (Format-PaneRole $members[$i]))
+        }
+        if (-not $main) { Write-Host '  None of them is the main pane: leave PaneSide empty to make this one the main pane.' -ForegroundColor Cyan }
+    }
+
     while ($true) {
-        $answer = Read-Host "PaneSide beside the group's app (left/right/up/down; - for none, as for the app itself) [$PaneSide]"
+        $answer = Read-Host "PaneSide: where this pane goes (left/right/up/down; - for none: the main pane) [$PaneSide]"
         if ($answer -eq '-') { $answer = '' } elseif (-not $answer) { $answer = $PaneSide }
         $answer = ([string]$answer).ToLowerInvariant()
         if (-not $answer -or $answer -in @('left', 'right', 'up', 'down')) { $PaneSide = $answer; break }
         Write-Host 'PaneSide must be left, right, up or down' -ForegroundColor Yellow
     }
-    if (-not $PaneSide) { return @{ Group = $Group; PaneSide = ''; PaneRatio = ''; PaneBeside = '' } }
+    if (-not $PaneSide) {
+        if ($main) { Write-Host "  Note: '$([string](Get-AppField $main 'Name'))' is the main pane already; this second one would go right of it" -ForegroundColor Yellow }
+        return @{ Group = $Group; PaneSide = ''; PaneRatio = ''; PaneBeside = '' }
+    }
+
+    if ($members.Count -eq 0) {
+        $PaneBeside = ''
+    } else {
+        while ($true) {
+            $answer = Read-Host "PaneBeside: the pane it splits (number from the list above; - for the main pane) [$PaneBeside]"
+            if ($answer -eq '-') { $PaneBeside = ''; break }
+            if (-not $answer) { $answer = $PaneBeside }
+            if (-not $answer) { break }
+            $picked = if ($answer -match '^\d+$' -and [int]$answer -ge 1 -and [int]$answer -le $members.Count) { $members[[int]$answer - 1] }
+                else { $members | Where-Object { ([string](Get-AppField $_ 'Name')) -ieq $answer } | Select-Object -First 1 }
+            if ($picked) { $PaneBeside = [string](Get-AppField $picked 'Name'); break }
+            Write-Host "'$answer' is not a member of group '$Group': enter a number from the list, or - for the main pane" -ForegroundColor Yellow
+            $PaneBeside = ''
+        }
+    }
 
     while ($true) {
-        $answer = Read-Host "PaneRatio (percent of the pane it splits, 1-99; - for half) [$PaneRatio]"
+        $answer = Read-Host "PaneRatio: percent of that pane it takes (1-99; - for half) [$PaneRatio]"
         if ($answer -eq '-') { $answer = '' } elseif (-not $answer) { $answer = $PaneRatio }
         if (-not $answer -or ($answer -match '^\d+$' -and [int]$answer -ge 1 -and [int]$answer -le 99)) { $PaneRatio = $answer; break }
         Write-Host 'PaneRatio must be a whole number from 1 to 99' -ForegroundColor Yellow
     }
-    $answer = Read-Host "PaneBeside (name of the group's pane to split, e.g. for 2x2; - for the group's app) [$PaneBeside]"
-    if ($answer -eq '-') { $PaneBeside = '' } elseif ($answer) { $PaneBeside = $answer }
     return @{ Group = $Group; PaneSide = $PaneSide; PaneRatio = $PaneRatio; PaneBeside = $PaneBeside }
 }
 
@@ -584,7 +638,7 @@ Export-ModuleMember -Function @(
     'Get-AppField', 'Test-HasValue', 'Get-AppDisplayType', 'Read-AppsFile', 'Save-AppsFile', 'Get-SupportedApps',
     'Test-AppNameExists', 'Add-AppToFile', 'Update-AppInFile', 'Remove-AppFromFile', 'New-AppEntry', 'New-ProcessEntry',
     'Merge-UnmanagedFields', 'Format-AppJson', 'Get-GroupForAppPath', 'Get-AppNameForAppPath', 'Set-AppGroupInFile',
-    'Read-LayoutFields', 'Add-LayoutFields', 'Get-VenvActivateScript', 'Find-Venv', 'Get-PackageManager',
+    'Read-LayoutFields', 'Format-PaneRole', 'Add-LayoutFields', 'Get-VenvActivateScript', 'Find-Venv', 'Get-PackageManager',
     'Find-ManagePy', 'Find-RequirementsFile', 'Get-DetectedAppType', 'Find-PythonFiles', 'Read-AppType',
     'Read-CustomCommand', 'Select-IndexFile', 'Get-RandomPort', 'Read-PortNumber', 'Confirm-Action',
     'ConvertTo-PsLiteral', 'Split-EnvPrefix', 'Get-AppRunCommand', 'Test-PortInUse', 'Get-PortPids', 'Stop-ProcessById',
